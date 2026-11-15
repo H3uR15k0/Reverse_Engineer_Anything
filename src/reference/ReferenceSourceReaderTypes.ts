@@ -3,6 +3,7 @@ import type { BigIntStats } from "node:fs";
 import type { Result } from "../domain/result.js";
 import type { AnalysisCleanupObservation } from "../domain/analysisErrorBase.js";
 import type { ArtifactResourceScope } from "../resources/index.js";
+import type { DirectoryValidation } from "./ReferenceSourceReaderValidate.js";
 
 export type ReferenceSourceEntryKind =
   | "file"
@@ -97,6 +98,11 @@ export interface ReferenceSourceReaderError {
 
 export type PendingDirectory = {
   readonly path: string;
+  /**
+   * Identity admission started ahead of this directory's turn. It is an
+   * observation only; traversal consumes it in its original order.
+   */
+  validation?: Promise<DirectoryValidation>;
 };
 
 export type TraversalState = {
@@ -118,6 +124,8 @@ export type TraversalState = {
     readonly kind: ReferenceSourceExclusionKind;
   }>;
   readonly pending: PendingDirectory[];
+  /** Closing admissions of enumerated directories, oldest first. */
+  readonly settling: Promise<void>[];
   rootFailure?: ReferenceSourceRootFailure;
   rootFailureCause?: { readonly value: unknown };
   bytesRead: number;

@@ -6,7 +6,8 @@ import {
   writeFile,
   type FileHandle,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Dirent } from "node:fs";
 
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -591,4 +592,81 @@ it("preserves null cancellation and retained directory cleanup across retry", as
   expect(resources.hasPending).toBe(true);
   expect(resources.cleanupResources).toEqual([root]);
   expect(closeCalls).toBe(1);
+});
+
+// Directory admissions run ahead of their turn (#11365). Each later lookup
+// below finishes sooner than the one before it, so completion order reverses
+// start order; policy must still run, and refuse first, in traversal order.
+it("runs directory policy in traversal order when prefetched admissions finish out of order", async () => {
+  const root = await createTestTempDirectory("rea-reference-ordered-");
+  for (const name of ["a", "b", "c", "d", "e", "f"])
+    await mkdir(join(root, name));
+  const resources = new ArtifactResourceScope();
+  onTestFinished(() => resources.close());
+  let started = 0;
+  lstatMock.mockImplementation(async (...args) => {
+    if (dirname(String(args[0])) === root) {
+      started += 1;
+      await delay(Math.max(0, 80 - started * 10));
+    }
+    return actual.lstat(...args);
+  });
+  const listed: string[] = [];
+  const policy: string[] = [];
+  const result = await readReferenceSource(root, resources, {
+    shouldExclude: (path, kind) => {
+      if (kind === "directory") listed.push(path);
+      return false;
+    },
+    beforeDirectory: async (path) => {
+      policy.push(path);
+      return path === "."
+        ? ok(undefined)
+        : err({
+            tag: "reference-source-reader",
+            code: "io",
+            message: `refused ${path}`,
+          });
+    },
+  });
+  expect(listed).toHaveLength(6);
+  expect(policy).toEqual([".", listed[0]]);
+  expect(result).toMatchObject({
+    ok: false,
+    error: { code: "io", message: `refused ${listed[0]}` },
+  });
+});
+
+it("settles every lookup started ahead of its turn before a cancelled read returns", async () => {
+  const root = await createTestTempDirectory("rea-reference-settled-");
+  for (const name of ["a", "b", "c", "d", "e", "f"]) {
+    await mkdir(join(root, name));
+    await writeFile(join(root, name, "source.ts"), "observed");
+  }
+  const resources = new ArtifactResourceScope();
+  onTestFinished(() => resources.close());
+  // Each later lookup takes longer, so lookups started ahead of the cancelled
+  // directory are still running when it stops.
+  let started = 0;
+  let inFlight = 0;
+  lstatMock.mockImplementation(async (...args) => {
+    started += 1;
+    inFlight += 1;
+    try {
+      await delay(started * 3);
+      return await actual.lstat(...args);
+    } finally {
+      inFlight -= 1;
+    }
+  });
+  const controller = new AbortController();
+  const result = await readReferenceSource(root, resources, {
+    signal: controller.signal,
+    beforeDirectory: async (path) => {
+      if (path !== ".") controller.abort("stop at the first child");
+      return ok(undefined);
+    },
+  });
+  expect(inFlight).toBe(0);
+  expect(result).toMatchObject({ ok: false, error: { code: "cancelled" } });
 });
